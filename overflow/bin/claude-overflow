@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# claude-overflow — keep a Claude Code conversation going when you hit a usage
+# limit: on to your next account, then (optionally) a pay-as-you-go API key.
+#
+# Conversations are local files, so the same session resumes under any login.
+# Extra accounts each get their own config folder (CLAUDE_CONFIG_DIR) with the
+# conversation history, settings and skills symlinked to your main ~/.claude.
+set -euo pipefail
+
+SERVICE="claude-overflow-api-key"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-overflow"
+STATE_FILE="$STATE_DIR/last-mode"
+FLAG_FILE="$STATE_DIR/limit-hit"
+ACCOUNTS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/claude-overflow/accounts"
+MAIN_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+MAIN_JSON="${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/.claude.json}"; MAIN_JSON="${MAIN_JSON:-$HOME/.claude.json}"
+SHARED=(projects settings.json skills agents commands plugins CLAUDE.md keybindings.json history.jsonl)
+
+die() { printf 'claude-overflow: %s\n' "$*" >&2; exit 1; }
+say() { printf 'claude-overflow: %s\n' "$*"; }
+need_claude() { command -v claude >/dev/null 2>&1 || die "Claude Code (claude) is not installed"; }
+
+# ---- API key storage: macOS Keychain, or libsecret on Linux ----------------
+store_key() {
+  if command -v security >/dev/null 2>&1; then
+    security add-generic-password -U -a "$USER" -s "$SERVICE" -w "$1"
+  elif command -v secret-tool >/dev/null 2>&1; then
+    printf '%s' "$1" | secret-tool store --label="claude-overflow API key" service "$SERVICE"
+  else
+    die "no secret store found (need macOS Keychain or secret-tool)"
+  fi
+}
+read_key() {
+  if command -v security >/dev/null 2>&1; then
+    security find-generic-password -a "$USER" -s "$SERVICE" -w 2>/dev/null
+  elif command -v secret-tool >/dev/null 2>&1; then
+    secret-tool lookup service "$SERVICE" 2>/dev/null
+  fi
+}
+delete_key() {
+  if command -v security >/dev/null 2>&1; then
+    security delete-generic-password -a "$USER" -s "$SERVICE" >/dev/null 2>&1
+  elif command -v secret-tool >/dev/null 2>&1; then
+    secret-tool clear service "$SERVICE"
+  fi
+}
+have_key() { [[ -n "$(read_key || true)" ]]; }
+
+remember() { mkdir -p "$STATE_DIR"; printf '%s\n' "$1" > "$STATE_FILE"; }
+
+# ---- accounts ----------------------------------------------------------------
+account_names() {
+  [[ -d "$ACCOUNTS_DIR" ]] || return 0
+  find "$ACCOUNTS_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort
+}
+account_dir() { printf '%s/%s' "$ACCOUNTS_DIR" "$1"; }
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,30}$ && "$1" != main && "$1" != api ]]; }
+
+logged_in() { # $1 = config dir or "" for main
+  local out
+  if [[ -n "$1" ]]; then out="$(CLAUDE_CONFIG_DIR="$1" claude auth status 2>/dev/null || true)"
+  else out="$(claude auth status 2>/dev/null || true)"; fi
+  printf '%s' "$out" | grep -q '"loggedIn": *true'
+}
+
+link_shared() { # $1 = account dir
+  local item
+  mkdir -p "$MAIN_DIR/projects"
+  for item in "${SHARED[@]}"; do
+    [[ -e "$MAIN_DIR/$item" && ! -e "$1/$item" && ! -L "$1/$item" ]] && ln -s "$MAIN_DIR/$item" "$1/$item"
+  done
+  return 0
+}
+
+cmd_account() {
+  local sub="${1:-list}"; shift || true
+  case "$sub" in
+    add)
+      need_claude
+      local name="${1:-}"; valid_name "$name" || die "usage: claude-overflow account add <name>  (lowercase letters, digits, dashes)"
+      local dir; dir="$(account_dir "$name")"
+      mkdir -p "$dir"; link_shared "$dir"
+      say "sign in with your '$name' Claude account in the browser window..."
+      CLAUDE_CONFIG_DIR="$dir" claude auth login --claudeai
+      # Carry over user-scope MCP servers from the main config, if any.
+      if command -v jq >/dev/null 2>&1 && [[ -f "$MAIN_JSON" && -f "$dir/.claude.json" ]] \
+         && jq -e '.mcpServers' "$MAIN_JSON" >/dev/null 2>&1; then
+        local tmp; tmp="$(mktemp)"
+        jq --slurpfile m "$MAIN_JSON" '.mcpServers = $m[0].mcpServers' "$dir/.claude.json" > "$tmp" && mv "$tmp" "$dir/.claude.json"
+      fi
+      if logged_in "$dir"; then say "account '$name' is ready"; else say "account '$name' is not signed in yet - run this again"; fi
+      ;;
+    list)
+      need_claude
+      printf '%-12s %s\n' main "$(logged_in "" && echo 'signed in' || echo 'NOT signed in')  ($MAIN_DIR)"
+      local n
+      while IFS= read -r n; do
+        [[ -n "$n" ]] || continue
+        printf '%-12s %s\n' "$n" "$(logged_in "$(account_dir "$n")" && echo 'signed in' || echo 'NOT signed in')"
+      done < <(account_names)
+      printf '%-12s %s\n' api "$(have_key && echo 'key stored' || echo 'no key (optional)')"
+      ;;
+    remove)
+      local name="${1:-}"; valid_name "$name" || die "usage: claude-overflow account remove <name>"
+      local dir; dir="$(account_dir "$name")"
+      [[ -d "$dir" ]] || die "no account named '$name'"
+      CLAUDE_CONFIG_DIR="$dir" claude auth logout >/dev/null 2>&1 || true
+      rm -rf -- "$dir"   # removes the symlinks, never what they point to
+      say "removed account '$name'"
+      ;;
+    *) die "usage: claude-overflow account add|list|remove [name]" ;;
+  esac
+}
+
+# ---- launching -------------------------------------------------------------
+# Default to resuming the latest conversation here unless the user passed their own.
+resume_args() {
+  for a in "$@"; do
+    case "$a" in -r|--resume|--resume=*|-c|--continue) return 0 ;; esac
+  done
+  printf '%s\n' "--continue"
+}
+
+# Run one step of the chain (not exec'd, so `run` regains control on exit).
+# $1 = main | api | <account name>
+run_step() {
+  local step="$1"; shift
+  remember "$step"
+  case "$step" in
+    main) env -u ANTHROPIC_API_KEY CLAUDE_OVERFLOW_MODE=sub claude "$@" ;;
+    api)  ANTHROPIC_API_KEY="$(read_key)" CLAUDE_OVERFLOW_MODE=api claude "$@" ;;
+    *)    env -u ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR="$(account_dir "$step")" CLAUDE_OVERFLOW_MODE=sub claude "$@" ;;
+  esac
+}
+
+# Called by Claude Code's StopFailure hook (matcher: rate_limit). Records the
+# session that hit the limit so `run` can reopen it on the next account.
+cmd_hook() {
+  local input sid
+  input="$(cat)"
+  [[ "${CLAUDE_OVERFLOW_MODE:-}" == sub ]] || return 0   # only inside `run`, never on the API key
+  sid="$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "${sid:-}" > "$FLAG_FILE"
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e 'display notification "Type /exit - this conversation continues on your next account." with title "Claude usage limit reached"' >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# Start on the main account. Each time you /exit after hitting a usage limit,
+# reopen the same conversation on the next account: main -> extra accounts -> API key.
+cmd_run() {
+  need_claude
+  local chain=(main) n
+  while IFS= read -r n; do [[ -n "$n" ]] && chain+=("$n"); done < <(account_names)
+  have_key && chain+=(api)
+
+  local i=0 status sid args=("$@")
+  while :; do
+    rm -f "$FLAG_FILE"
+    status=0
+    run_step "${chain[$i]}" ${args[@]+"${args[@]}"} || status=$?
+    [[ -f "$FLAG_FILE" ]] || return "$status"
+    sid="$(cat "$FLAG_FILE")"; rm -f "$FLAG_FILE"
+    i=$((i + 1))
+    if (( i >= ${#chain[@]} )); then
+      say "usage limit hit on '${chain[$((i - 1))]}' and there is no account left to switch to."
+      say "add one with 'claude-overflow account add <name>' or an API key with 'claude-overflow setup'."
+      return "$status"
+    fi
+    say "usage limit hit on '${chain[$((i - 1))]}' - continuing this conversation on '${chain[$i]}'..."
+    if [[ -n "$sid" ]]; then args=(--resume "$sid"); else args=(--continue); fi
+  done
+}
+
+# Manually reopen the latest conversation here on a given account / the API key.
+cmd_use() {
+  need_claude
+  local step="${1:-}"; shift || true
+  case "$step" in
+    main|api) ;;
+    "") die "usage: claude-overflow use <main|api|account-name> [claude args]" ;;
+    *) [[ -d "$(account_dir "$step")" ]] || die "no account named '$step' (see: claude-overflow account list)" ;;
+  esac
+  [[ "$step" != api ]] || have_key || die "no API key stored - run: claude-overflow setup"
+  local extra; extra="$(resume_args "$@")"
+  say "reopening on '$step'"
+  # shellcheck disable=SC2086
+  run_step "$step" $extra "$@"
+}
+
+cmd_setup() {
+  need_claude
+  cat <<'EOF'
+Paste an Anthropic API key from https://console.anthropic.com/settings/keys
+Tip: buy a small amount of prepaid credit and leave auto-reload OFF - that's your cap.
+EOF
+  local key
+  read -r -s -p "API key: " key; echo
+  [[ "$key" == sk-ant-* ]] || die "that doesn't look like an Anthropic API key (sk-ant-...)"
+  store_key "$key"
+  echo "Saved to your system keychain. It is only used as the last fallback, or via: claude-overflow use api"
+  echo "The first time, Claude Code asks whether to use this key - answer Yes."
+}
+
+cmd_status() {
+  cmd_account list
+  if [[ -f "$STATE_FILE" ]]; then echo "Last launch: $(cat "$STATE_FILE")"; else echo "Last launch: none yet"; fi
+  [[ -n "${ANTHROPIC_API_KEY:-}" ]] && echo "Note: ANTHROPIC_API_KEY is set in this shell, so plain 'claude' bills the API."
+  return 0
+}
+
+cmd_help() {
+  cat <<'EOF'
+claude-overflow - keep a Claude Code conversation going past a usage limit.
+
+  claude-overflow run                start Claude; when you hit a usage limit, type /exit
+                                     and the same conversation reopens on the next account
+  claude-overflow account add <name> sign in a second Claude account (own config folder,
+                                     shared conversations/settings/skills)
+  claude-overflow account list       show accounts and whether each is signed in
+  claude-overflow account remove <n> sign out and remove an account
+  claude-overflow setup              (optional) store an API key as the last fallback
+  claude-overflow use <name|main|api> reopen the latest conversation here on that login
+  claude-overflow status             accounts + last login used
+  claude-overflow remove             delete the stored API key
+
+Order when limits hit:  main -> added accounts (alphabetical) -> API key (if stored)
+Extra arguments go to claude, e.g.  claude-overflow use b --resume <session-id>
+EOF
+}
+
+case "${1:-help}" in
+  run)     shift; cmd_run "$@" ;;
+  hook)    cmd_hook ;;
+  account) shift; cmd_account "$@" ;;
+  use)     shift; cmd_use "$@" ;;
+  api)     shift; cmd_use api "$@" ;;
+  sub)     shift; cmd_use main "$@" ;;
+  setup)   cmd_setup ;;
+  status)  cmd_status ;;
+  remove)  delete_key && echo "Removed." || echo "Nothing stored." ;;
+  help|-h|--help) cmd_help ;;
+  *) cmd_help; exit 1 ;;
+esac
