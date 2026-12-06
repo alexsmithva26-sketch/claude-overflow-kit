@@ -9,13 +9,11 @@ Two small tools for anyone who runs Claude Code on more than one Claude plan:
   showing what Claude Code is doing, your 5-hour and weekly usage, and, next to them,
   **which account you're on and which one is next**:
 
-  ```
-  ACCOUNT        5H ↻2h10m    WK ↻3d4h
-  MAIN ▸ PRO     ▮▮▮▯▯ 61%    ▮▯▯▯▯ 22%
-  ```
+  ![Touch Bar: SWITCHES AT LIMIT, MAIN to PRO, next to the 5-hour and weekly usage](touchbar-account-chip.png)
 
-  The account chip turns amber (`SWITCH SOON`) at 85% of either limit and red at 95%, so you
-  can see the switch coming. It only appears once you've added a second account.
+  **SWITCHES AT LIMIT** with a badge for the account you're on and an arrow to the next one.
+  At 85% of either limit it reads **SWITCH SOON · 92%** and the badge turns amber, red at 95%.
+  It only appears once you've added a second account.
 
 Each half works on its own; together they cover "keep working past the limit" and "see it coming".
 

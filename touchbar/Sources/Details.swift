@@ -238,29 +238,52 @@ enum DetailsRenderer {
     static let usageWidth: CGFloat = 150
 
     /// Width of the claude-overflow account chip that sits left of the usage gauges.
-    static let accountWidth: CGFloat = 84
+    static let accountWidth: CGFloat = 122
 
     /// Everything right-aligned on the main bar: usage gauges, plus the account chip when shown.
     static func mainBarRightWidth(_ accounts: OverflowAccounts?) -> CGFloat {
         usageWidth + (accounts == nil ? 0 : accountWidth)
     }
 
-    /// "MAIN ▸ PRO": the account Claude runs on now and the one it moves to at the limit.
-    /// Amber from 85% of the 5-hour or weekly limit, red from 95% (the switch is close).
+    private static let pillFont = NSFont.systemFont(ofSize: 10, weight: .bold)
+    private static let nextFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+
+    /// Reads on its own:   SWITCHES AT LIMIT
+    ///                     [MAIN] → PRO
+    /// The filled badge is the account Claude runs on now; the arrow points at the one it moves
+    /// to when the 5-hour or weekly limit runs out. From 85% the label says how close it is and
+    /// the badge turns amber, red from 95%.
     static func drawAccount(_ c: CGContext, bounds: CGRect, accounts a: OverflowAccounts, limits l: Limits?) {
-        let x = bounds.maxX - usageWidth - accountWidth + 4
+        var x = bounds.maxX - usageWidth - accountWidth + 4
+        let maxX = x + accountWidth - 12
         c.setFillColor(CGColor(gray: 1, alpha: 0.15))
         c.fill(CGRect(x: x - 8, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
 
         let used = max(l?.fiveHour ?? 0, l?.week ?? 0)
         let near = a.next != nil && used >= 85
-        let label = a.next == nil ? "LAST ACCOUNT" : near ? "SWITCH SOON" : "ACCOUNT"
-        let value = a.next.map { "\(a.active.uppercased()) ▸ \($0.uppercased())" } ?? a.active.uppercased()
-        let color: NSColor = !near ? .white
-            : used >= 95 ? NSColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
-            : NSColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
-        text(label, labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1), maxWidth: accountWidth - 12)
-        text(value, valueFont, color, at: NSPoint(x: x, y: bounds.minY + 13), maxWidth: accountWidth - 12)
+        let warn = used >= 95 ? NSColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
+                              : NSColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
+        let label = a.next == nil ? "LAST ACCOUNT · NO SWITCH"
+            : near ? "SWITCH SOON · \(Int(used.rounded()))%" : "SWITCHES AT LIMIT"
+        text(label, labelFont, near ? warn : NSColor(white: 1, alpha: 0.45),
+             at: NSPoint(x: x, y: bounds.minY + 1), maxWidth: accountWidth - 12)
+
+        // Badge for the account in use.
+        let name = a.active.uppercased()
+        let pw = ceil(width(name, pillFont)) + 10, ph: CGFloat = 14, py = bounds.minY + 13
+        let fill = near ? warn.cgColor : CGColor(gray: 1, alpha: 0.92)
+        c.setFillColor(fill)
+        c.addPath(CGPath(roundedRect: CGRect(x: x, y: py, width: pw, height: ph), cornerWidth: 4, cornerHeight: 4, transform: nil))
+        c.fillPath()
+        text(name, pillFont, .black, at: NSPoint(x: x + 5, y: py), maxWidth: pw - 6)
+        x += pw + 5
+
+        // Arrow and the next account, dimmer: it's where you go, not where you are.
+        if let next = a.next {
+            text("→", nextFont, NSColor(white: 1, alpha: 0.55), at: NSPoint(x: x, y: py - 1))
+            x += ceil(width("→", nextFont)) + 4
+            text(next.uppercased(), nextFont, NSColor(white: 1, alpha: 0.7), at: NSPoint(x: x, y: py), maxWidth: max(10, maxX - x))
+        }
     }
 
     /// Draws compact 5-hour and weekly gauges right-aligned in `bounds` (the main bar, always on).
